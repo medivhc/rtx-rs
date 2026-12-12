@@ -30,8 +30,8 @@
 //!   [`rtx_core::ProtocolMachine::next_wakeup`], with [`INITIAL_RTO`],
 //!   [`MAX_RTO`] and [`MAX_RETRANSMISSIONS`] as constants.
 //! - Regular nomination: the controlling side nominates a `Succeeded` pair
-//!   with `USE-CANDIDATE`; the controlled side accepts only for a `Succeeded`
-//!   pair. Aggressive nomination is not implemented.
+//!   with `USE-CANDIDATE`. The controlled side waits for its own check to
+//!   succeed. Aggressive nomination is not implemented.
 //! - Minimal consent freshness: a valid Binding indication on the nominated
 //!   pair refreshes a timestamp; [`Checklist::is_consent_stale`] answers the
 //!   staleness query. The state machine never sends keepalives.
@@ -140,9 +140,10 @@
 //!
 //! The controlling side nominates the highest-priority `Succeeded` pair by
 //! sending `USE-CANDIDATE`; it completes when the matching success response
-//! arrives. The controlled side marks the pair nominated and the checklist
-//! `Completed` only when a `USE-CANDIDATE` request arrives for a pair that is
-//! already `Succeeded`. All other nomination markers are ignored.
+//! arrives. The controlled side completes once it has both `USE-CANDIDATE`
+//! and a successful local check for the same pair, in either order. Failure
+//! clears a pending nomination. Retries receive a response without repeating
+//! completion events or restarting consent.
 //!
 //! # Consent
 //!
