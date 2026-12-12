@@ -47,8 +47,9 @@ Additional transitions:
   flight (if any) without advancing state.
 - A handshake message with `message_seq > expected` aborts with
   `UnexpectedMessageSequence`.
-- A record that fails replay/too-old/stale-epoch classification is ignored.
-  Every other record error aborts.
+- Replay, too-old and stale-epoch records are ignored. While waiting for
+  CCS in either Finished state, an early epoch-1 handshake record is also
+  ignored. Other unexpected epochs still abort.
 - `ChangeCipherSpec` is **not** handshake progress: receiving it does not
   cancel the last flight or its retransmission timer. A peer that stops after
   CCS is driven to `Timeout` → `Failed` after the retry budget.
@@ -69,9 +70,9 @@ R2-1's record API is reused as-is; no record API signature is changed.
   `RecordCipher`.
 - A datagram may carry several records. The machine walks them in order and
   installs the read cipher between records, so a CCS and a Finished in one
-  datagram are handled correctly, provided CCS precedes Finished. A protected
-  epoch-1 record that arrives before CCS is rejected rather than buffered
-  (recorded as a gap in section 7).
+  datagram are handled correctly when CCS precedes Finished. An early
+  epoch-1 handshake record in either CCS wait is discarded without updating
+  replay state, the transcript or the retry deadline.
 - Record sequence numbers are owned by two `RecordEncoder`s (epoch 0 and
   epoch 1); retransmissions always use fresh record sequence numbers while
   keeping the original handshake `message_seq` and bytes.
@@ -226,10 +227,9 @@ Differential limitations, recorded rather than hidden:
   establishment it responds to a peer's retransmitted final flight with the
   same bounded budget. Once the budget is exhausted it stops responding; the
   peer still has its own `Timeout` → `Failed` exit.
-- CCS/Finished reordering: a protected epoch-1 record received before CCS is
-  rejected with `RecordError::UnexpectedEpoch`; it is not buffered. CCS must be
-  processed first. Loss of CCS or Finished is handled by the retransmission
-  timer, not by reordering support.
+- There is no reorder buffer for CCS and Finished. If CCS is lost or delayed,
+  the peer must retransmit Finished after CCS. Recovery uses the same bounded
+  flight retransmission budget as loss of Finished alone.
 - `RecordCipher` (owned by R2-1) drops its AEAD key and fixed IV without an
   explicit zeroization hook. This PR zeroizes the master secret, key block,
   shared secret and SRTP material, but cannot change R2-1's record type; that
@@ -247,7 +247,7 @@ interoperability proof: both endpoints are this crate's machines.
 
 | Peer | Evidence | Verdict | Blocking gap |
 |---|---|---|---|
-| In-process pair (`HandshakeMachine` client + server, no sockets) | `tests/handshake_scenarios.rs`: `minimal_handshake_establishes_both_sides` plus the retransmission, duplicate, timeout and failure scenarios (DTLS-HS-INT-001 … 033) | Proven | None for the two in-tree machines. This says nothing about a wire peer. |
+| In-process pair (`HandshakeMachine` client + server, no sockets) | `tests/handshake_scenarios.rs`: `minimal_handshake_establishes_both_sides` plus the retransmission, duplicate, timeout and failure scenarios (DTLS-HS-INT-001 … 035) | Proven | None for the two in-tree machines. This says nothing about a wire peer. |
 | Real UDP pump (`127.0.0.1:0`, non-blocking `UdpSocket`, injected clock) | `tests/dtls_udp_pump.rs`: `handshake_completes_over_real_udp`, `single_flight_loss_is_recovered_by_retransmission`, `duplicated_flights_still_establish_once`, `garbage_datagrams_do_not_panic` | Proven (same-profile peer) | None for transport behaviour: records are encoded, sent, received and decoded over real UDP, and loss/duplication/garbage are handled by the frozen contract. The peer is not a third-party stack, so this is not interoperability evidence. |
 | OpenSSL handshake-message vector | `tests/handshake_openssl.rs`: captured OpenSSL 3.0.13 `ClientHello` parsed and negotiated by the server machine | Proven at the handshake-message layer only | The captured datagram uses record version `{254, 255}`, which the record layer rejects; the vector is re-wrapped in `{254, 253}` for negotiation. It is a parse/negotiation vector, not a live handshake. |
 | Stock OpenSSL DTLS 1.2 wire handshake | None; no live-handshake test exists in this tree | **Not proven** | (1) This profile sends no Certificate message and verifies only the `ServerKeyExchange` signature against a provisioned raw Ed25519 key, while stock OpenSSL uses X.509 `Certificate`/`CertificateVerify` and a certificate-key signature algorithm. (2) No handshake fragmentation/reassembly. (3) No `HelloVerifyRequest`/cookie exchange. (4) Record version is pinned to `{254, 253}`, so OpenSSL's first DTLS 1.0-compatible record with `{254, 255}` is rejected. (5) No certificate-chain or name validation. To prove it: a certificate-path work item, or a peer implementation aligned with this profile (no Certificate, raw Ed25519 key, `{254, 253}`, no fragmentation, no cookies). |

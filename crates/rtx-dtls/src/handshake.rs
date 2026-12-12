@@ -672,6 +672,14 @@ where
     fn process_record(&mut self, record: &Record<'_>) -> Result<(), HandshakeError> {
         let header = record.header;
         if header.epoch > self.read_epoch {
+            // Finished may arrive before a lost or reordered CCS. Discard it
+            // without touching replay state or extending the retry deadline.
+            if header.epoch == 1
+                && header.content_type == ContentType::Handshake
+                && self.waiting_for_ccs()
+            {
+                return Ok(());
+            }
             return Err(HandshakeError::Record(RecordError::UnexpectedEpoch));
         }
         if header.epoch < self.read_epoch {
@@ -712,14 +720,16 @@ where
         }
     }
 
-    fn process_change_cipher_spec(&mut self, payload: &[u8]) -> Result<(), HandshakeError> {
-        if self.read_epoch != 0
-            || payload != [1]
-            || !matches!(
+    fn waiting_for_ccs(&self) -> bool {
+        self.read_epoch == 0
+            && matches!(
                 self.state,
                 HandshakeState::WaitServerFinished | HandshakeState::WaitClientFinished
             )
-        {
+    }
+
+    fn process_change_cipher_spec(&mut self, payload: &[u8]) -> Result<(), HandshakeError> {
+        if payload != [1] || !self.waiting_for_ccs() {
             return Err(HandshakeError::UnexpectedChangeCipherSpec);
         }
         let cipher = match self.role {

@@ -877,7 +877,7 @@ fn epoch_and_protected_record_checks() {
     let mut client = make_client(HandshakeCrypto::new(0x4444));
     let mut server = make_server(HandshakeCrypto::new(0x5555));
     deliver_server_flight(&mut client, &mut server, 1_000);
-    let future_epoch = plaintext_record(ContentType::Handshake, 1, 10, &[0u8; 24]);
+    let future_epoch = plaintext_record(ContentType::Handshake, 2, 10, &[0u8; 24]);
     assert_eq!(
         client.handle_input(datagram(1_001, &future_epoch)),
         Err(HandshakeError::Record(
@@ -1123,15 +1123,10 @@ fn client_ccs_keeps_finished_flight_and_established_server_responds() {
     assert_eq!(replay_response, 2, "server resends CCS and Finished");
 }
 
-// DTLS-HS-INT-033 — N-1: epoch-1 before CCS is rejected, not buffered. The
-// documented behavior is a terminal UnexpectedEpoch.
+// DTLS-HS-INT-033 — a future epoch outside the CCS wait is still fatal.
 #[test]
-fn future_epoch_before_ccs_is_rejected() {
+fn future_epoch_before_key_exchange_is_rejected() {
     let mut client = make_client(HandshakeCrypto::new(0xD1D1));
-    let mut server = make_server(HandshakeCrypto::new(0xD2D2));
-    deliver_server_flight(&mut client, &mut server, 1_000);
-    assert_eq!(client.state(), HandshakeState::WaitServerFinished);
-
     let protected = plaintext_record(ContentType::Handshake, 1, 0, &[0u8; 24]);
     assert_eq!(
         client.handle_input(datagram(1_001, &protected)),
@@ -1140,4 +1135,73 @@ fn future_epoch_before_ccs_is_rejected() {
         ))
     );
     assert_eq!(client.state(), HandshakeState::Failed);
+}
+
+// DTLS-HS-INT-034 — the server can recover when only the client CCS is lost.
+#[test]
+fn lost_client_ccs_recovers_on_retransmission() {
+    let mut client = make_client(HandshakeCrypto::new(0x1111));
+    let mut server = make_server(HandshakeCrypto::new(0x2222));
+    deliver_server_flight(&mut client, &mut server, 1_000);
+
+    // Deliver ClientKeyExchange and Finished. Only ChangeCipherSpec is lost.
+    let mut buffer = [0u8; MAX_HANDSHAKE_RECORD_LEN];
+    let mut delivered = 0;
+    while let Some(len) = client.poll_transmit(&mut buffer).unwrap() {
+        let record = Record::decode(&buffer[..len]).unwrap();
+        if record.header.content_type != ContentType::ChangeCipherSpec {
+            server
+                .handle_input(datagram(1_001, &buffer[..len]))
+                .unwrap();
+            delivered += 1;
+        }
+    }
+    assert_eq!(delivered, 2);
+    assert_eq!(server.state(), HandshakeState::WaitClientFinished);
+    assert!(server.next_wakeup().is_some());
+
+    // A retransmitted flight includes a fresh ChangeCipherSpec and Finished.
+    let deadline = client.next_wakeup().expect("client retransmission timer");
+    client.handle_input(Input::Timeout(deadline)).unwrap();
+    let mut now = deadline.as_micros();
+    drive(&mut client, &mut server, &mut now).expect("handshake completes after one lost record");
+    assert_eq!(
+        established_material(&mut client),
+        established_material(&mut server)
+    );
+}
+
+// DTLS-HS-INT-035 — an early server Finished cannot postpone the client timer.
+#[test]
+fn lost_server_ccs_recovers_on_retransmission() {
+    let mut client = make_client(HandshakeCrypto::new(0x3333));
+    let mut server = make_server(HandshakeCrypto::new(0x4444));
+    deliver_server_flight(&mut client, &mut server, 1_000);
+
+    let mut buffer = [0u8; MAX_HANDSHAKE_RECORD_LEN];
+    while let Some(len) = client.poll_transmit(&mut buffer).unwrap() {
+        server
+            .handle_input(datagram(1_001, &buffer[..len]))
+            .unwrap();
+    }
+    let deadline = client.next_wakeup().unwrap();
+    let ccs = server.poll_transmit(&mut buffer).unwrap().unwrap();
+    assert_eq!(
+        Record::decode(&buffer[..ccs]).unwrap().header.content_type,
+        ContentType::ChangeCipherSpec
+    );
+    let finished = server.poll_transmit(&mut buffer).unwrap().unwrap();
+    client
+        .handle_input(datagram(1_002, &buffer[..finished]))
+        .unwrap();
+    assert_eq!(client.state(), HandshakeState::WaitServerFinished);
+    assert_eq!(client.next_wakeup(), Some(deadline));
+
+    client.handle_input(Input::Timeout(deadline)).unwrap();
+    let mut now = deadline.as_micros();
+    drive(&mut client, &mut server, &mut now).unwrap();
+    assert_eq!(
+        established_material(&mut client),
+        established_material(&mut server)
+    );
 }
