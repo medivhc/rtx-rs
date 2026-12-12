@@ -113,3 +113,27 @@ fn m3_q6_timer_after_close_is_ignored() {
         "the drained connection has no timers left"
     );
 }
+
+#[test]
+fn close_deadline_makes_progress_at_reported_time() {
+    let pki = TestPki::new();
+    let server = Endpoint::new(server_config(&pki, &[ALPN], TransportConfig::default())).unwrap();
+    let client = Endpoint::new(client_config(&pki, &[ALPN])).unwrap();
+    let mut harness = Harness::new(server);
+    let index = harness.add_client(client);
+    harness.establish_with_latency(5_001);
+
+    let connection = harness.clients[index].connection;
+    let endpoint = &mut harness.clients[index].endpoint;
+    endpoint.close(connection, harness.now, 0, b"done").unwrap();
+    let mut buffer = Vec::new();
+    while endpoint.poll_transmit(harness.now, &mut buffer).is_some() {}
+    let deadline = endpoint.poll_timeout().expect("close timer");
+    endpoint.handle_timeout(deadline);
+    while endpoint.poll_transmit(deadline, &mut buffer).is_some() {}
+    let next = endpoint.poll_timeout();
+    assert!(
+        next.is_none_or(|time| time > deadline),
+        "handled {deadline:?}, next {next:?}"
+    );
+}
