@@ -493,3 +493,24 @@ fn provider_is_usable_behind_trait_objects() {
         .expect("static provider");
     assert_eq!(digest, digest2);
 }
+
+#[test]
+fn aead_leaves_spare_capacity_untouched() {
+    let p = provider();
+    for (algorithm, key) in [
+        (AeadAlgorithm::Aes128Gcm, key().as_slice()),
+        (AeadAlgorithm::Aes256Gcm, &[0x11; 32]),
+    ] {
+        let mut buf = [0xDD; 64];
+        buf[..4].copy_from_slice(b"data");
+        let written = p
+            .seal_in_place(algorithm, key, &nonce(), b"", &mut buf, 4)
+            .expect("the buffer holds the payload and tag");
+        assert_eq!(written, 4 + TAG_LEN);
+        assert!(buf[written..].iter().all(|&byte| byte == 0xDD));
+        let read = p
+            .open_in_place(algorithm, key, &nonce(), b"", &mut buf[..written])
+            .expect("round trip");
+        assert_eq!(&buf[..read], b"data");
+    }
+}
