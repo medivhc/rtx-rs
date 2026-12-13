@@ -24,6 +24,25 @@
 > environment variables that `run.sh` already supports. The harness and the
 > scenarios themselves were not modified.
 
+### Limits of the published measurements
+
+The committed JSON files and tables below preserve the original `dc205c3`
+run. Before using these results for comparisons, rerun the affected scenarios
+with the [current harness](../benchmarks/m3/README.md).
+
+- PB1 used a 1100-byte receive queue for batches of up to 64 DATAGRAMs of
+  1000 bytes each. Queue eviction and loopback socket drops distorted delivery
+  and throughput. FIFO timestamp matching could also pair an echo with the
+  wrong send in PB1, PS6 and PS8, even at zero injected loss. The harness now
+  matches sequence numbers and counts unanswered sends separately from
+  simulated drops. PB1 uses a larger queue and the pump drains UDP bursts.
+- PS10 active-max combined the last successful level's counts with time and
+  allocations from all attempts. Its rates, CPU and allocation figures need
+  a fresh run. The current harness measures each level independently and
+  reports the last success. Process RSS remains a high-water mark.
+
+### Reproduction
+
 - Gate: `docs/m3-m4-gates.md` §1.4 (`M3-P1`–`P8`, `M3-PS1`–`PS10`, `M3-PB1`,
   `M3-PM1`–`PM6`, `M3-PT1`–`PT6`).
 - Harness: `benchmarks/m3/` (standalone crate + `run.sh`); counting allocator
@@ -57,7 +76,7 @@ set, CPU model, kernel, batch, loss, RTT and seed — and this file lists all
 ten names verbatim. The harness additionally records `affinity`,
 `clock_ticks_per_second` and `clock_ticks_source`.
 
-Dimension units and measurement points:
+The following units and measurement points describe the original baseline.
 
 | Dimension | Unit | Measurement point |
 |---|---|---|

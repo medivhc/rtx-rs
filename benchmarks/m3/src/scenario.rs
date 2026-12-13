@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use rtx_core::Timestamp;
 use rtx_quic::{ConnectionId, StreamError, StreamId};
+use rtx_testkit::alloc::{self, SceneTag};
 use rtx_webtransport::datagram;
 use rtx_webtransport::ids::SessionId;
 
@@ -287,56 +288,73 @@ pub fn latency_point(kind: Kind) -> &'static str {
 ///
 /// Returns a message when the scenario cannot run to completion.
 pub fn run(scenario: &Scenario, config: &RunConfig) -> Result<Measurement, String> {
-    let tag = rtx_testkit::alloc::scene(scenario.id);
-    rtx_testkit::alloc::reset(tag);
-    let wall_start = Instant::now();
-    let cpu_start = meta::cpu_time_micros(config.environment.clock_ticks_per_second);
-    let rss_start = meta::rss_peak_bytes();
-    let outcome = {
-        let _scope = rtx_testkit::alloc::enter(tag);
-        run_body(scenario, config)
-    };
-    let cpu_end = meta::cpu_time_micros(config.environment.clock_ticks_per_second);
-    let rss_end = meta::rss_peak_bytes();
-    let snapshot = rtx_testkit::alloc::snapshot(tag);
-
-    let mut measurement = outcome?;
-    measurement.wall_micros = meta::wall_micros(wall_start);
-    measurement.cpu_micros = cpu_end.unwrap_or(0).saturating_sub(cpu_start.unwrap_or(0));
-    measurement.rss_peak_bytes = rss_end.or(rss_start);
-    measurement.heap_peak_bytes = snapshot.peak_live_bytes;
-    measurement.alloc_count = snapshot.alloc_count;
-    measurement.free_count = snapshot.free_count;
-    measurement.allocated_bytes = snapshot.allocated_bytes;
-    measurement.notes.push(
-        "allocation counts cover the whole scenario, including harness bookkeeping".to_owned(),
-    );
-    Ok(measurement)
-}
-
-fn run_body(scenario: &Scenario, config: &RunConfig) -> Result<Measurement, String> {
+    let tag = alloc::scene(scenario.id);
+    let ticks = config.environment.clock_ticks_per_second;
     match scenario.kind {
         Kind::Rtt {
             rtt_millis,
             webtransport,
-        } => run_rtt(config, rtt_millis, webtransport),
+        } => measure(tag, ticks, || run_rtt(config, rtt_millis, webtransport)),
         Kind::Handshake {
             concurrency,
             loss_percent,
-        } => run_handshake(config, concurrency, loss_percent),
+        } => measure(tag, ticks, || {
+            run_handshake(config, concurrency, loss_percent)
+        }),
         Kind::Datagram {
             rtt_millis,
             loss_percent,
-        } => run_datagram(config, rtt_millis, loss_percent),
+        } => measure(tag, ticks, || {
+            run_datagram(config, rtt_millis, loss_percent)
+        }),
         Kind::Stream {
             direction,
             size_mebibytes,
             concurrency,
-        } => run_stream(config, direction, size_mebibytes, concurrency),
-        Kind::Idle { requested } => run_idle(config, requested),
-        Kind::Active => run_active(config),
-        Kind::Batch { batch } => run_batch(config, batch),
+        } => measure(tag, ticks, || {
+            run_stream(config, direction, size_mebibytes, concurrency)
+        }),
+        Kind::Idle { requested } => measure(tag, ticks, || run_idle(config, requested)),
+        Kind::Active => {
+            let ladder: &[u32] = if smoke(config) {
+                &[10, 20]
+            } else {
+                &[100, 500, 1000, 2500, 5000]
+            };
+            run_active(tag, ticks, ladder, |level| run_active_level(config, level))
+        }
+        Kind::Batch { batch } => measure(tag, ticks, || run_batch(config, batch)),
     }
+}
+
+/// Collect one set of counters over exactly one attempt.
+fn measure(
+    tag: SceneTag,
+    ticks: u64,
+    body: impl FnOnce() -> Result<Measurement, String>,
+) -> Result<Measurement, String> {
+    alloc::reset(tag);
+    let cpu_start = meta::cpu_time_micros(ticks);
+    let wall_start = Instant::now();
+    let mut measurement = {
+        let _scope = alloc::enter(tag);
+        body()
+    }?;
+    measurement.wall_micros = meta::wall_micros(wall_start);
+    let cpu_end = meta::cpu_time_micros(ticks);
+    let snapshot = alloc::snapshot(tag);
+    measurement.cpu_micros = cpu_end
+        .zip(cpu_start)
+        .map_or(0, |(end, start)| end.saturating_sub(start));
+    measurement.rss_peak_bytes = meta::rss_peak_bytes();
+    measurement.heap_peak_bytes = snapshot.peak_live_bytes;
+    measurement.alloc_count = snapshot.alloc_count;
+    measurement.free_count = snapshot.free_count;
+    measurement.allocated_bytes = snapshot.allocated_bytes;
+    measurement
+        .notes
+        .push("allocation counts include harness bookkeeping for this measurement".to_owned());
+    Ok(measurement)
 }
 
 fn smoke(config: &RunConfig) -> bool {
@@ -920,17 +938,24 @@ fn run_idle(config: &RunConfig, requested: u32) -> Result<Measurement, String> {
 }
 
 /// PS10: largest runnable active session count, tried over a ladder.
-fn run_active(config: &RunConfig) -> Result<Measurement, String> {
-    let ladder: &[u32] = if smoke(config) {
-        &[10, 20]
-    } else {
-        &[100, 500, 1000, 2500, 5000]
-    };
-    let mut best: Option<Measurement> = None;
+fn run_active(
+    tag: SceneTag,
+    ticks: u64,
+    ladder: &[u32],
+    mut run_level: impl FnMut(u32) -> Result<Measurement, String>,
+) -> Result<Measurement, String> {
+    let mut best = None;
     for &level in ladder {
-        match run_active_level(config, level) {
+        match measure(tag, ticks, || run_level(level)) {
             Ok(measurement) => best = Some(measurement),
-            Err(_) => break,
+            Err(error) => {
+                let reason = format!("active level {level} failed with {error}");
+                let Some(mut measurement) = best else {
+                    return Err(reason);
+                };
+                measurement.notes.push(reason);
+                return Ok(measurement);
+            }
         }
     }
     best.ok_or_else(|| "no active-session level ran".to_owned())
@@ -941,11 +966,20 @@ fn run_active_level(config: &RunConfig, level: u32) -> Result<Measurement, Strin
     let ids = sim.connect_many(level)?;
     sim.pump_until(handshake_cap(config), |sim| {
         sim.client_handshakes >= u64::from(level)
+    })
+    .map_err(|error| {
+        format!(
+            "{error} ({} of {level} handshakes completed)",
+            sim.client_handshakes
+        )
     })?;
     let payload = pattern(64);
+    let mut sent = 0u64;
     let mut echoes = 0u64;
     for id in &ids {
-        sim.try_send_datagram(*id, &payload)?;
+        if sim.try_send_datagram(*id, &payload)? {
+            sent += 1;
+        }
     }
     let mut buffer = vec![0u8; 128];
     let start = Instant::now();
@@ -963,18 +997,18 @@ fn run_active_level(config: &RunConfig, level: u32) -> Result<Measurement, Strin
                 }
             }
         }
-        if echoes >= u64::from(level) {
+        if echoes >= sent {
             break;
         }
         sim.wait(Duration::from_millis(1))?;
     }
-    if echoes < u64::from(level) / 2 {
+    if echoes < u64::from(level).div_ceil(2) {
         return Err(format!(
-            "active level {level} produced {echoes} echoes, below half the sessions"
+            "{echoes} echoes from {sent} accepted sends, below half the sessions"
         ));
     }
-    let mut measurement = Measurement {
-        packets_sent: u64::from(level),
+    Ok(Measurement {
+        packets_sent: sent,
         packets_received: echoes,
         payload_bytes: echoes.saturating_mul(64),
         wire_bytes_out: sim.wire_bytes_out,
@@ -998,17 +1032,10 @@ fn run_active_level(config: &RunConfig, level: u32) -> Result<Measurement, Strin
         requested_sessions: Some(u64::from(level)),
         effective_sessions: Some(sim.client_handshakes),
         notes: vec![
-            "active throughput is one 64 B DATAGRAM per session; the ladder stops at the first level that cannot echo half its sessions"
-                .to_owned(),
+            "one 64 B DATAGRAM attempted per session, requiring echoes from at least half the sessions".to_owned(),
+            "time and allocations cover the selected level only. RSS is a process high-water mark".to_owned(),
         ],
-    };
-    if sim.client_handshakes < u64::from(level) {
-        measurement.notes.push(format!(
-            "{} of {level} handshakes completed",
-            sim.client_handshakes
-        ));
-    }
-    Ok(measurement)
+    })
 }
 
 /// PB1: datagram batching.
@@ -1261,6 +1288,42 @@ fn pattern(len: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_ladder_measures_the_last_success_in_isolation() {
+        let tag = alloc::scene("test-active-ladder");
+        let selected = run_active(tag, 100, &[10, 20, 30, 40], |level| {
+            let size = if level == 20 { 4096 } else { 65536 };
+            std::hint::black_box(vec![0u8; size]);
+            if level == 30 {
+                return Err("timeout".to_owned());
+            }
+            Ok(Measurement {
+                connections: u64::from(level),
+                packets_sent: u64::from(level),
+                ..Measurement::default()
+            })
+        })
+        .unwrap();
+        assert_eq!(selected.connections, 20);
+        assert_eq!(selected.packets_sent, 20);
+        assert_eq!(selected.allocated_bytes, 4096);
+        assert_eq!(selected.heap_peak_bytes, 4096);
+        assert!(
+            selected
+                .notes
+                .iter()
+                .any(|n| n.contains("30") && n.contains("timeout"))
+        );
+    }
+
+    #[test]
+    fn active_ladder_reports_first_level_failure() {
+        let tag = alloc::scene("test-active-failure");
+        let error =
+            run_active(tag, 100, &[10, 20], |_| Err("no handshakes".to_owned())).unwrap_err();
+        assert!(error.contains("10") && error.contains("no handshakes"));
+    }
 
     #[test]
     fn missing_reordered_and_duplicate_echoes_do_not_shift_latency() {

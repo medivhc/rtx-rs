@@ -51,10 +51,6 @@ pub struct Params {
     pub rtt_micros: u64,
     /// Netem seed.
     pub seed: u64,
-    /// Sessions requested by the scenario (idle/active only).
-    pub requested_sessions: Option<u64>,
-    /// Sessions the harness actually ran (idle/active only).
-    pub effective_sessions: Option<u64>,
 }
 
 /// One scenario run's raw measurement.
@@ -171,6 +167,14 @@ impl Measurement {
             ),
             ("wire_bytes", Some(wire_bytes as f64)),
             ("payload_bytes", Some(self.payload_bytes as f64)),
+            (
+                "sessions_requested",
+                self.requested_sessions.map(|count| count as f64),
+            ),
+            (
+                "sessions_effective",
+                self.effective_sessions.map(|count| count as f64),
+            ),
             ("connections", Some(self.connections as f64)),
             ("handshakes", Some(self.handshakes as f64)),
             ("streams", Some(self.streams as f64)),
@@ -378,17 +382,22 @@ pub fn build(input: &DocumentInput<'_>) -> Json {
         ),
         (
             "sessions_requested",
-            Json::opt_u64(input.params.requested_sessions),
+            metric(median_value(&median, "sessions_requested")),
         ),
         (
             "sessions_effective",
-            Json::opt_u64(input.params.effective_sessions),
+            metric(median_value(&median, "sessions_effective")),
         ),
     ]);
 
-    let mut notes: Vec<Json> = base
-        .map(|run| run.notes.iter().cloned().map(Json::Str).collect())
-        .unwrap_or_default();
+    // A larger tier may fail for different reasons across measured runs.
+    let mut notes = Vec::new();
+    for note in input.runs.iter().flat_map(|run| &run.notes) {
+        let entry = Json::Str(note.clone());
+        if !notes.contains(&entry) {
+            notes.push(entry);
+        }
+    }
     if input.smoke {
         notes.insert(
             0,
@@ -781,6 +790,57 @@ mod tests {
         assert_eq!(percentile(&samples, 95.0), Some(95.0));
         assert_eq!(percentile(&samples, 99.0), Some(99.0));
         assert_eq!(percentile(&[], 50.0), None);
+    }
+
+    #[test]
+    fn counters_follow_the_measured_runs_and_keep_later_failures() {
+        let environment = super::Environment::discover(Some("0123456789abcdef")).unwrap();
+        let mut runs: Vec<_> = [100, 500, 500]
+            .into_iter()
+            .map(|count| Measurement {
+                requested_sessions: Some(count),
+                effective_sessions: Some(count),
+                connections: count,
+                packets_sent: count,
+                packets_received: count - 2,
+                packets_dropped: 1,
+                payload_bytes: (count - 2) * 64,
+                wall_micros: 1_000_000,
+                ..Measurement::default()
+            })
+            .collect();
+        runs[2].notes.push("level 1000 timed out".to_owned());
+        let document = super::build(&super::DocumentInput {
+            scenario: "ps10-active-max",
+            latency_point: "not sampled",
+            smoke: true,
+            full_suite: false,
+            environment: &environment,
+            params: super::Params::default(),
+            warmup_runs: 0,
+            runs: &runs,
+        });
+        let counters = document.get("counters").unwrap();
+        for (key, expected) in [
+            ("sessions_effective", 500),
+            ("sessions_requested", 500),
+            ("connections", 500),
+            ("payload_bytes", 498 * 64),
+            ("datagrams_unanswered", 2),
+            ("dropped_by_netem", 1),
+        ] {
+            assert_eq!(
+                counters.get(key).unwrap().as_f64(),
+                Some(f64::from(expected)),
+                "{key}"
+            );
+        }
+        let notes = document.get("notes").unwrap().as_array().unwrap();
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.as_str() == Some("level 1000 timed out"))
+        );
     }
 
     #[test]

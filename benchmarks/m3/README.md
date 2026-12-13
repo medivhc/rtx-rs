@@ -56,6 +56,16 @@ that reserve as 32 bytes. For a 1100-byte advertisement the HTTP Datagram is
 numbers (`max_datagram_frame_size`, `datagram_payload_bytes`) and the
 derivation are recorded in the JSON.
 
+### PS10 active sessions
+
+Each level gets its own wall clock, CPU interval and allocation counters.
+A run reports the highest successful level, including endpoint construction,
+handshakes and one 64-byte DATAGRAM attempt per session. At least half of the
+sessions must echo. A failed higher level contributes a reason to `notes`.
+The RSS reading is the process high-water mark at the end of the selected
+level and may include earlier attempts. The per-run session counts appear
+in `measurements`. The summary counters use their medians.
+
 ## Pump and wait mechanism
 
 Both endpoints live in one process and are driven by two loopback UDP sockets.
@@ -151,9 +161,8 @@ run. The JSON keeps `cycles: null` with the command that *would* collect it.
 
 ## Boundaries (explicitly)
 
-- This directory does **not** produce the M3 baseline. The first baseline is
-  the coordinator's `xc` run; `docs/m3-benchmarks.md` is an empty skeleton in
-  this change.
+- The historical `xc` baseline and its measurement limitations are recorded
+  in `docs/m3-benchmarks.md`.
 - No Chrome/Firefox interoperability, no embedded profile, no M3-F fuzz
   targets, no decoder optimization claim. `M3-F3` forbids calling the decoders
   optimized before those fuzz targets exist; `m3_pt2_frame_codec_zero_alloc`
