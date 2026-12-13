@@ -576,7 +576,7 @@ fn duo_completes_with_the_highest_priority_usable_pair_nominated() {
 }
 
 #[test]
-fn controlled_ignores_nomination_before_the_pair_succeeds() {
+fn controlled_defers_nomination_until_the_pair_succeeds() {
     let mut controllee = single_pair(Role::Controlled, TIE_CONTROLLED);
     controllee.start(T0).expect("start");
     let check = sends(&drain(&mut controllee)).remove(0);
@@ -607,8 +607,7 @@ fn controlled_ignores_nomination_before_the_pair_succeeds() {
     );
     assert!(!controllee.pair(0).expect("pair").is_nominated());
 
-    // The real success response to the earlier check must not resurrect the
-    // ignored nomination.
+    // The reverse check completes the pending nomination.
     let mut buffer = [0u8; 64];
     let writer = rtx_stun::message::MessageWriter::new(
         &mut buffer,
@@ -619,13 +618,16 @@ fn controlled_ignores_nomination_before_the_pair_succeeds() {
     let length = writer.written();
     deliver(&mut controllee, now + ONE_MICRO, A1, B1, &buffer[..length]).expect("response");
     let events = drain(&mut controllee);
-    assert!(
-        events
-            .iter()
-            .any(|event| matches!(event, Event::CheckSucceeded { pair: 0 }))
-    );
-    assert_eq!(controllee.state(), ChecklistState::Running);
-    assert!(controllee.nominated_pair().is_none());
+    assert!(matches!(
+        events.as_slice(),
+        [
+            Event::CheckSucceeded { pair: 0 },
+            Event::PairNominated { pair: 0 },
+            Event::ChecklistCompleted { pair: 0 },
+        ]
+    ));
+    assert_eq!(controllee.state(), ChecklistState::Completed);
+    assert!(controllee.nominated_pair().unwrap().is_nominated());
 }
 
 #[test]
@@ -1655,4 +1657,103 @@ fn event_accessors_cover_every_variant() {
     assert!(checklist_failed.source().is_none());
     assert!(checklist_failed.destination().is_none());
     assert!(checklist_failed.nominated().is_none());
+}
+
+/// Exchange both requests and deliver only the response to the controller.
+/// The caller chooses when to deliver the response to the controlled agent.
+fn crossed_checks() -> (Checklist, Checklist, Event, Event) {
+    let mut controller = single_pair(Role::Controlling, TIE_CONTROLLING);
+    let mut controlled = single_pair(Role::Controlled, TIE_CONTROLLED);
+    controller.start(T0).unwrap();
+    controlled.start(T0).unwrap();
+    let forward = sends(&drain(&mut controller)).remove(0);
+    let reverse = sends(&drain(&mut controlled)).remove(0);
+    deliver(&mut controlled, T0, A1, B1, forward.payload().unwrap()).unwrap();
+    deliver(&mut controller, T0, B1, A1, reverse.payload().unwrap()).unwrap();
+    let delayed = responses(&drain(&mut controller)).remove(0);
+    let success = responses(&drain(&mut controlled)).remove(0);
+    deliver(&mut controller, T0, B1, A1, success.payload().unwrap()).unwrap();
+    let nomination = sends(&drain(&mut controller)).remove(0);
+    assert_eq!(nomination.nominated(), Some(true));
+    (controller, controlled, nomination, delayed)
+}
+
+#[test]
+fn nomination_before_reverse_response() {
+    let (mut controller, mut controlled, nomination, delayed) = crossed_checks();
+    let mut now = T0 + ONE_MICRO;
+    deliver(&mut controlled, now, A1, B1, nomination.payload().unwrap()).unwrap();
+    let ack = responses(&drain(&mut controlled)).remove(0);
+    now += ONE_MICRO;
+    deliver(&mut controller, now, B1, A1, ack.payload().unwrap()).unwrap();
+    now += ONE_MICRO;
+    deliver(&mut controlled, now, A1, B1, delayed.payload().unwrap()).unwrap();
+
+    assert_eq!(controller.state(), ChecklistState::Completed);
+    assert_eq!(controlled.pair(0).unwrap().state(), PairState::Succeeded);
+    assert_eq!(
+        controlled.state(),
+        ChecklistState::Completed,
+        "all checks delivered, next wakeups {:?} and {:?}",
+        controller.next_wakeup(),
+        controlled.next_wakeup()
+    );
+    assert!(controlled.nominated_pair().is_some());
+}
+
+#[test]
+fn repeated_nomination_emits_completion_once() {
+    let (mut controller, mut controlled, nomination, delayed) = crossed_checks();
+    deliver(&mut controlled, T0, A1, B1, delayed.payload().unwrap()).unwrap();
+    deliver(&mut controlled, T0, A1, B1, nomination.payload().unwrap()).unwrap();
+    let mut events = drain(&mut controlled);
+    assert_eq!(controlled.state(), ChecklistState::Completed);
+
+    // Drop the first acknowledgement. The controller retries the same transaction.
+    let deadline = controller.next_wakeup().unwrap();
+    controller.handle_input(Input::Timeout(deadline)).unwrap();
+    let retry = sends(&drain(&mut controller)).remove(0);
+    assert_eq!(retry.transaction_id(), nomination.transaction_id());
+    deliver(&mut controlled, deadline, A1, B1, retry.payload().unwrap()).unwrap();
+    events.extend(drain(&mut controlled));
+    assert_eq!(responses(&events).len(), 2);
+    assert!(controlled.is_consent_stale(deadline, ONE_MICRO));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::ChecklistCompleted { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::PairNominated { .. }))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn failed_reverse_check_discards_pending_nomination() {
+    let (_, mut controlled, nomination, delayed) = crossed_checks();
+    deliver(&mut controlled, T0, A1, B1, nomination.payload().unwrap()).unwrap();
+    drain(&mut controlled);
+
+    let mut buffer = [0u8; 32];
+    let len = rtx_stun::message::MessageWriter::new(
+        &mut buffer,
+        MessageType::new(METHOD_BINDING, rtx_stun::message::CLASS_ERROR_RESPONSE),
+        delayed.transaction_id().unwrap(),
+    )
+    .unwrap()
+    .written();
+    deliver(&mut controlled, T0, A1, B1, &buffer[..len]).unwrap();
+    deliver(&mut controlled, T0, A1, B1, delayed.payload().unwrap()).unwrap();
+    assert_eq!(controlled.state(), ChecklistState::Failed);
+    assert!(controlled.nominated_pair().is_none());
+    assert!(matches!(
+        drain(&mut controlled).as_slice(),
+        [Event::CheckFailed { pair: 0 }, Event::ChecklistFailed,]
+    ));
 }

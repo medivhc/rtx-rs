@@ -13,6 +13,7 @@ use rtx_stun::message::{
 };
 use rtx_stun::xoraddr::XorMappedAddress;
 
+use crate::pair::Nomination;
 use crate::{
     COMPONENT_RTP, Candidate, CandidatePair, CandidateType, IceError, PairState, Role, Transport,
 };
@@ -127,8 +128,8 @@ pub enum Event {
         pair: u16,
         /// Transaction id echoed from the request.
         transaction_id: TransactionId,
-        /// `true` when the request carried `USE-CANDIDATE` and the pair was
-        /// already `Succeeded`.
+        /// `true` when this request confirms or repeats a nomination.
+        /// A nomination awaiting the reverse check reports `false`.
         accepted_nomination: bool,
         /// Encoded Binding success response.
         message: [u8; MAX_STUN_MESSAGE_SIZE],
@@ -593,19 +594,21 @@ impl Checklist {
             index
         };
 
+        // USE-CANDIDATE can overtake the response to our own check. Keep
+        // the nomination on this pair until that check succeeds (RFC 8445 §7.3.1.5).
         let mut accepted_nomination = false;
-        if nomination
-            && self
-                .pairs
-                .get(pair_index)
-                .is_some_and(|pair| pair.state() == PairState::Succeeded)
-        {
-            self.pairs.set_nominated(pair_index, true);
-            self.nominated_pair = Some(pair_index);
-            self.consent_timestamp = Some(meta.now);
-            self.state = ChecklistState::Completed;
-            self.cancel_outstanding();
-            accepted_nomination = true;
+        if nomination && self.role == Role::Controlled {
+            if self.state == ChecklistState::Running {
+                if let Some(pair) = self.pairs.get_mut(pair_index) {
+                    match pair.state() {
+                        PairState::Succeeded => accepted_nomination = true,
+                        PairState::Failed => {}
+                        _ => pair.nomination = Nomination::Pending,
+                    }
+                }
+            } else {
+                accepted_nomination = self.nominated_pair == Some(pair_index);
+            }
         }
 
         self.events.push(Event::SendResponse {
@@ -616,14 +619,22 @@ impl Checklist {
             message: response,
             message_len: response_len,
         })?;
-        if accepted_nomination {
-            self.events
-                .push(Event::PairNominated { pair: pair_index })?;
-            self.events
-                .push(Event::ChecklistCompleted { pair: pair_index })?;
+        if accepted_nomination && self.state == ChecklistState::Running {
+            return self.complete_nomination(pair_index, meta.now);
         }
-        self.drive(meta.now)?;
-        Ok(())
+        self.drive(meta.now)
+    }
+
+    fn complete_nomination(&mut self, index: u16, now: Timestamp) -> Result<(), IceError> {
+        self.cancel_outstanding();
+        if let Some(pair) = self.pairs.get_mut(index) {
+            pair.nomination = Nomination::Confirmed;
+        }
+        self.nominated_pair = Some(index);
+        self.consent_timestamp = Some(now);
+        self.state = ChecklistState::Completed;
+        self.events.push(Event::PairNominated { pair: index })?;
+        self.events.push(Event::ChecklistCompleted { pair: index })
     }
 
     fn handle_response(
@@ -651,24 +662,18 @@ impl Checklist {
         }
 
         if message.typ.class == CLASS_SUCCESS_RESPONSE {
+            self.outstanding = None;
             if check.nominated {
-                self.pairs.set_nominated(check.pair, true);
-                self.nominated_pair = Some(check.pair);
-                self.consent_timestamp = Some(meta.now);
-                self.state = ChecklistState::Completed;
-                self.outstanding = None;
-                self.events
-                    .push(Event::PairNominated { pair: check.pair })?;
-                self.events
-                    .push(Event::ChecklistCompleted { pair: check.pair })?;
-            } else {
-                self.pairs.set_state(check.pair, PairState::Succeeded);
-                self.outstanding = None;
-                self.events
-                    .push(Event::CheckSucceeded { pair: check.pair })?;
-                self.drive(meta.now)?;
+                return self.complete_nomination(check.pair, meta.now);
             }
-            return Ok(());
+            let pending = pair.nomination == Nomination::Pending;
+            self.pairs.set_state(check.pair, PairState::Succeeded);
+            self.events
+                .push(Event::CheckSucceeded { pair: check.pair })?;
+            if pending {
+                return self.complete_nomination(check.pair, meta.now);
+            }
+            return self.drive(meta.now);
         }
 
         // A matching error response fails the check (RFC 8445 §7.2.5.2.1).
@@ -1008,23 +1013,15 @@ impl PairTable {
         self.slots.get(usize::from(index)).and_then(Option::as_ref)
     }
 
-    fn set_state(&mut self, index: u16, state: PairState) {
-        if let Some(pair) = self
-            .slots
+    fn get_mut(&mut self, index: u16) -> Option<&mut CandidatePair> {
+        self.slots
             .get_mut(usize::from(index))
             .and_then(Option::as_mut)
-        {
-            pair.set_state(state);
-        }
     }
 
-    fn set_nominated(&mut self, index: u16, nominated: bool) {
-        if let Some(pair) = self
-            .slots
-            .get_mut(usize::from(index))
-            .and_then(Option::as_mut)
-        {
-            pair.set_nominated(nominated);
+    fn set_state(&mut self, index: u16, state: PairState) {
+        if let Some(pair) = self.get_mut(index) {
+            pair.set_state(state);
         }
     }
 

@@ -299,7 +299,7 @@ impl AeadProvider for RustCryptoProvider {
                 .encrypt_in_place_detached(nonce, aad, payload)
                 .map_err(|_| CryptoError::BackendFailure)?,
         };
-        tag.copy_from_slice(&full_tag);
+        tag[..TAG_LEN].copy_from_slice(&full_tag);
         Ok(needed)
     }
 

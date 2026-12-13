@@ -540,6 +540,14 @@ async fn m3_b_loopback_matrix() {
     let datagrams_received = log.matches("event=datagram_received").count();
     let datagrams_echoed = log.matches("event=datagram_sent").count();
 
+    // Both the three sequential sessions and the two concurrent sessions
+    // leave only the two H3 control streams open, with no retained payload.
+    for connection in [0, 1] {
+        let expected = format!(
+            "event=connection_streams connection={connection} open_streams=2 output_capacity=0"
+        );
+        assert!(log.contains(&expected), "expected {expected}");
+    }
     assert_eq!(connect_decoded, 5, "one decoded CONNECT per session");
     assert_eq!(responses_200, 5, "one 200 response per session");
     assert!(sessions_closed >= 5, "every session must be closed");

@@ -220,7 +220,7 @@ fn run() -> Result<(), String> {
         measurements.push(measurement);
     }
 
-    let params = params_for(&scenario, &config, measurements.first());
+    let params = params_for(&scenario, &config);
     let document = result::build(&DocumentInput {
         scenario: scenario.id,
         latency_point: scenario::latency_point(scenario.kind),
@@ -245,7 +245,7 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-fn params_for(scenario: &Scenario, config: &RunConfig, first: Option<&Measurement>) -> Params {
+fn params_for(scenario: &Scenario, config: &RunConfig) -> Params {
     let (batch, loss_percent, rtt_micros) = match scenario.kind {
         scenario::Kind::Rtt { rtt_millis, .. } => (1, 0, rtt_millis.saturating_mul(1_000)),
         scenario::Kind::Handshake { loss_percent, .. } => (1, loss_percent, 0),
@@ -261,8 +261,6 @@ fn params_for(scenario: &Scenario, config: &RunConfig, first: Option<&Measuremen
         loss_percent,
         rtt_micros,
         seed: config.seed,
-        requested_sessions: first.and_then(|run| run.requested_sessions),
-        effective_sessions: first.and_then(|run| run.effective_sessions),
     }
 }
 

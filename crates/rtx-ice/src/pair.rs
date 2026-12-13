@@ -24,6 +24,13 @@ pub enum PairState {
     Failed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Nomination {
+    None,
+    Pending,
+    Confirmed,
+}
+
 /// One candidate pair in the checklist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CandidatePair {
@@ -31,7 +38,7 @@ pub struct CandidatePair {
     remote: Candidate,
     priority: u64,
     state: PairState,
-    nominated: bool,
+    pub(crate) nomination: Nomination,
 }
 
 impl CandidatePair {
@@ -41,7 +48,7 @@ impl CandidatePair {
             remote,
             priority: pair_priority(local.priority(), remote.priority(), role),
             state: PairState::Frozen,
-            nominated: false,
+            nomination: Nomination::None,
         }
     }
 
@@ -72,15 +79,14 @@ impl CandidatePair {
     /// Returns `true` after a successful regular nomination.
     #[must_use]
     pub const fn is_nominated(self) -> bool {
-        self.nominated
+        matches!(self.nomination, Nomination::Confirmed)
     }
 
     pub(crate) fn set_state(&mut self, state: PairState) {
+        if state == PairState::Failed {
+            self.nomination = Nomination::None;
+        }
         self.state = state;
-    }
-
-    pub(crate) fn set_nominated(&mut self, nominated: bool) {
-        self.nominated = nominated;
     }
 }
 

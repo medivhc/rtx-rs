@@ -413,10 +413,13 @@ impl Server {
                     peer_max_datagram_frame_size.map_or_else(|| "absent".to_string(), |value| value.to_string()),
                 ));
             }
-            EventKind::HandshakeFailed(failure) => self.log.line(format!(
-                "event=quic_handshake_failed connection={} reason={failure:?}",
-                connection.as_u64()
-            )),
+            EventKind::HandshakeFailed(failure) => {
+                self.connections.remove(&connection);
+                self.log.line(format!(
+                    "event=quic_handshake_failed connection={} reason={failure:?}",
+                    connection.as_u64()
+                ));
+            }
             EventKind::Stream(rtx_quic::StreamEvent::Stopped { stream, error_code }) => {
                 self.log.line(format!(
                     "event=stream_stopped connection={} stream={} code={error_code}",
@@ -426,7 +429,17 @@ impl Server {
             }
             EventKind::DatagramReceived => {}
             EventKind::Closed(reason) => {
-                self.connections.remove(&connection);
+                if let Some(state) = self.connections.remove(&connection) {
+                    let output_capacity: usize = state
+                        .streams
+                        .values()
+                        .map(|stream| stream.out_buf.capacity())
+                        .sum();
+                    self.log.line(format!(
+                        "event=connection_streams connection={} open_streams={} output_capacity={output_capacity}",
+                        connection.as_u64(), state.streams.len()
+                    ));
+                }
                 self.log.line(format!(
                     "event=connection_close connection={} reason={}",
                     connection.as_u64(),
@@ -533,14 +546,6 @@ impl ConnState {
             if state.finished || state.peer_fin {
                 continue;
             }
-            // Server-initiated streams have no receive direction this harness
-            // reads (the reset stream's peer half is unused).
-            if matches!(
-                state.role,
-                Role::ServerOther | Role::ServerAutoUni { .. } | Role::ServerAutoBiReset { .. }
-            ) {
-                continue;
-            }
             loop {
                 match endpoint.read_stream(connection, state.id, &mut chunk) {
                     Ok(StreamRead::Data { len }) => {
@@ -603,6 +608,11 @@ impl ConnState {
         for id in ids {
             let action = self.advance_stream(connection, id, log);
             self.apply_action(connection, now, id, action, endpoint, log);
+            // A reset or parse error can end CONNECT without a FIN or close capsule.
+            if self.sessions.contains_key(&id) && self.streams.get(&id).is_some_and(|s| s.finished)
+            {
+                self.close_session(connection, id, "connect_aborted", log);
+            }
         }
     }
 
@@ -753,6 +763,9 @@ impl ConnState {
                                 return StreamAction::None;
                             }
                         }
+                    }
+                    if state.peer_fin {
+                        state.finished = true;
                     }
                     if let Some(payload) = settings {
                         return StreamAction::ClientSettings(payload);
@@ -1481,8 +1494,7 @@ impl ConnState {
             if state.out_finished {
                 continue;
             }
-            state.out_buf.clear();
-            state.out_pos = 0;
+            state.discard_output();
             state.out_reset = Some(WT_SESSION_GONE_CODE);
             state.reset_not_before = None;
             log.line(format!(
@@ -1659,11 +1671,7 @@ impl ConnState {
         endpoint: &mut Endpoint,
         log: &mut Log,
     ) {
-        let ids: Vec<u64> = self.streams.keys().copied().collect();
-        for id in ids {
-            let Some(state) = self.streams.get_mut(&id) else {
-                continue;
-            };
+        for state in self.streams.values_mut() {
             if state.out_finished {
                 continue;
             }
@@ -1707,7 +1715,10 @@ impl ConnState {
                     )),
                 }
                 state.out_finished = true;
-            } else if state.out_finish {
+            } else if state.out_finish
+                || (state.finished && state.id.direction() == rtx_quic::Direction::Bi)
+            {
+                // Also close the unused send half of an aborted client request.
                 let bytes = state.out_buf.len();
                 match endpoint.finish_stream(connection, state.id) {
                     Ok(()) => log.line(format!(
@@ -1725,6 +1736,15 @@ impl ConnState {
                 state.out_finished = true;
             }
         }
+
+        // QUIC owns accepted bytes. Keep only partial writes, active receive
+        // halves and streams still awaiting FIN or a deferred RESET_STREAM.
+        self.streams.retain(|_, state| {
+            if state.out_finished || state.out_pos == state.out_buf.len() {
+                state.discard_output();
+            }
+            !(state.finished && state.out_finished)
+        });
     }
 
     fn request_close(
@@ -1784,12 +1804,23 @@ impl StreamState {
             out_finish: false,
             out_reset: None,
             reset_not_before: None,
-            out_finished: false,
+            // An incoming uni stream has no send half. Server-initiated
+            // streams only send here, including the reset probe's unused
+            // peer half. The server control stream stays open after SETTINGS.
+            out_finished: role == Role::UniProbe,
             peer_fin: false,
-            finished: false,
+            finished: matches!(
+                role,
+                Role::ServerOther | Role::ServerAutoUni { .. } | Role::ServerAutoBiReset { .. }
+            ),
             connect_headers_seen: false,
             capsule_buf: Vec::new(),
         }
+    }
+
+    fn discard_output(&mut self) {
+        self.out_buf = Vec::new();
+        self.out_pos = 0;
     }
 }
 

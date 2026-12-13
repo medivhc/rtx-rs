@@ -51,10 +51,6 @@ pub struct Params {
     pub rtt_micros: u64,
     /// Netem seed.
     pub seed: u64,
-    /// Sessions requested by the scenario (idle/active only).
-    pub requested_sessions: Option<u64>,
-    /// Sessions the harness actually ran (idle/active only).
-    pub effective_sessions: Option<u64>,
 }
 
 /// One scenario run's raw measurement.
@@ -165,6 +161,20 @@ impl Measurement {
             ("packets_sent", Some(self.packets_sent as f64)),
             ("packets_received", Some(self.packets_received as f64)),
             ("packets_dropped", Some(self.packets_dropped as f64)),
+            (
+                "datagrams_unanswered",
+                Some(self.packets_sent.saturating_sub(self.packets_received) as f64),
+            ),
+            ("wire_bytes", Some(wire_bytes as f64)),
+            ("payload_bytes", Some(self.payload_bytes as f64)),
+            (
+                "sessions_requested",
+                self.requested_sessions.map(|count| count as f64),
+            ),
+            (
+                "sessions_effective",
+                self.effective_sessions.map(|count| count as f64),
+            ),
             ("connections", Some(self.connections as f64)),
             ("handshakes", Some(self.handshakes as f64)),
             ("streams", Some(self.streams as f64)),
@@ -331,7 +341,7 @@ pub fn build(input: &DocumentInput<'_>) -> Json {
         .map(|run| metric_object(run.metrics()))
         .collect();
 
-    let dimensions = dimensions(input, &median, base);
+    let dimensions = dimensions(input, &median);
 
     let counters = Json::object(vec![
         (
@@ -349,17 +359,18 @@ pub fn build(input: &DocumentInput<'_>) -> Json {
         ("connections", metric(median_value(&median, "connections"))),
         ("handshakes", metric(median_value(&median, "handshakes"))),
         ("streams", metric(median_value(&median, "streams"))),
-        (
-            "wire_bytes",
-            Json::from_u64(base.map_or(0, |run| run.wire_bytes_out + run.wire_bytes_in)),
-        ),
+        ("wire_bytes", metric(median_value(&median, "wire_bytes"))),
         (
             "payload_bytes",
-            Json::from_u64(base.map_or(0, |run| run.payload_bytes)),
+            metric(median_value(&median, "payload_bytes")),
         ),
         (
             "dropped_by_netem",
-            Json::from_u64(base.map_or(0, |run| run.packets_dropped)),
+            metric(median_value(&median, "packets_dropped")),
+        ),
+        (
+            "datagrams_unanswered",
+            metric(median_value(&median, "datagrams_unanswered")),
         ),
         (
             "max_datagram_frame_size",
@@ -371,17 +382,22 @@ pub fn build(input: &DocumentInput<'_>) -> Json {
         ),
         (
             "sessions_requested",
-            Json::opt_u64(input.params.requested_sessions),
+            metric(median_value(&median, "sessions_requested")),
         ),
         (
             "sessions_effective",
-            Json::opt_u64(input.params.effective_sessions),
+            metric(median_value(&median, "sessions_effective")),
         ),
     ]);
 
-    let mut notes: Vec<Json> = base
-        .map(|run| run.notes.iter().cloned().map(Json::Str).collect())
-        .unwrap_or_default();
+    // A larger tier may fail for different reasons across measured runs.
+    let mut notes = Vec::new();
+    for note in input.runs.iter().flat_map(|run| &run.notes) {
+        let entry = Json::Str(note.clone());
+        if !notes.contains(&entry) {
+            notes.push(entry);
+        }
+    }
     if input.smoke {
         notes.insert(
             0,
@@ -405,10 +421,7 @@ pub fn build(input: &DocumentInput<'_>) -> Json {
         (
             "runs",
             Json::object(vec![
-                (
-                    "measured",
-                    Json::Int(i64::try_from(input.runs.len()).unwrap_or(i64::MAX)),
-                ),
+                ("measured", Json::from_usize(input.runs.len())),
                 ("warmup", Json::Int(i64::from(input.warmup_runs))),
             ]),
         ),
@@ -446,11 +459,7 @@ fn median_value(median: &[(String, Option<f64>)], key: &str) -> Option<f64> {
         .and_then(|(_, value)| *value)
 }
 
-fn dimensions(
-    input: &DocumentInput<'_>,
-    median: &[(String, Option<f64>)],
-    base: Option<&Measurement>,
-) -> Json {
+fn dimensions(input: &DocumentInput<'_>, median: &[(String, Option<f64>)]) -> Json {
     let value = |key: &str| median_value(median, key);
     let throughput_wire = value("wire_bytes_per_second");
     let throughput_payload = value("payload_bytes_per_second");
@@ -458,7 +467,6 @@ fn dimensions(
     let p50 = value("p50_us");
     let p95 = value("p95_us");
     let p99 = value("p99_us");
-    let samples = base.map_or(0, |run| run.latency_samples.len());
 
     let cycles = std::env::var("RTX_BENCH_PERF_CYCLES")
         .ok()
@@ -504,10 +512,10 @@ fn dimensions(
                 ("p50_micros", metric(p50)),
                 ("p95_micros", metric(p95)),
                 ("p99_micros", metric(p99)),
-                ("samples", Json::from_usize(samples)),
+                ("samples", metric(value("latency_samples"))),
                 (
                     "measurement_point",
-                    if samples == 0 {
+                    if p50.is_none() {
                         Json::Null
                     } else {
                         Json::Str(input.latency_point.to_owned())
@@ -515,7 +523,7 @@ fn dimensions(
                 ),
                 (
                     "reason",
-                    reason(samples == 0, "no latency samples in this scenario"),
+                    reason(p50.is_none(), "no latency samples in this scenario"),
                 ),
             ]),
         ),
@@ -782,6 +790,57 @@ mod tests {
         assert_eq!(percentile(&samples, 95.0), Some(95.0));
         assert_eq!(percentile(&samples, 99.0), Some(99.0));
         assert_eq!(percentile(&[], 50.0), None);
+    }
+
+    #[test]
+    fn counters_follow_the_measured_runs_and_keep_later_failures() {
+        let environment = super::Environment::discover(Some("0123456789abcdef")).unwrap();
+        let mut runs: Vec<_> = [100, 500, 500]
+            .into_iter()
+            .map(|count| Measurement {
+                requested_sessions: Some(count),
+                effective_sessions: Some(count),
+                connections: count,
+                packets_sent: count,
+                packets_received: count - 2,
+                packets_dropped: 1,
+                payload_bytes: (count - 2) * 64,
+                wall_micros: 1_000_000,
+                ..Measurement::default()
+            })
+            .collect();
+        runs[2].notes.push("level 1000 timed out".to_owned());
+        let document = super::build(&super::DocumentInput {
+            scenario: "ps10-active-max",
+            latency_point: "not sampled",
+            smoke: true,
+            full_suite: false,
+            environment: &environment,
+            params: super::Params::default(),
+            warmup_runs: 0,
+            runs: &runs,
+        });
+        let counters = document.get("counters").unwrap();
+        for (key, expected) in [
+            ("sessions_effective", 500),
+            ("sessions_requested", 500),
+            ("connections", 500),
+            ("payload_bytes", 498 * 64),
+            ("datagrams_unanswered", 2),
+            ("dropped_by_netem", 1),
+        ] {
+            assert_eq!(
+                counters.get(key).unwrap().as_f64(),
+                Some(f64::from(expected)),
+                "{key}"
+            );
+        }
+        let notes = document.get("notes").unwrap().as_array().unwrap();
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.as_str() == Some("level 1000 timed out"))
+        );
     }
 
     #[test]

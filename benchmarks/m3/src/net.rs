@@ -169,9 +169,10 @@ impl Sim {
         loss_percent: u8,
         rtt_micros: u64,
         seed: u64,
+        datagram_receive_buffer_bytes: usize,
     ) -> Result<Self, String> {
         let transport = TransportConfig {
-            datagram_receive_buffer_bytes: Some(ADVERTISED_MAX_DATAGRAM_FRAME_SIZE),
+            datagram_receive_buffer_bytes: Some(datagram_receive_buffer_bytes),
             max_concurrent_bidi_streams: 100,
             max_concurrent_uni_streams: 100,
             ..TransportConfig::default()
@@ -466,6 +467,7 @@ impl Sim {
 
     fn transmit(&mut self, link: Link) -> Result<(), String> {
         let mut buffer = Vec::with_capacity(1500);
+        let mut burst = 0;
         loop {
             let now = self.now;
             let transmit = match link {
@@ -494,6 +496,14 @@ impl Sim {
                     .send_to(&payload, to_std_addr(destination))
                     .map_err(|error| format!("socket send: {error}"))?;
                 state.released = state.released.saturating_add(1);
+                // One QUIC transmit drain can span several application
+                // batches. Read the peer periodically so the loopback UDP
+                // socket does not overflow before the end of the round.
+                burst += 1;
+                if burst == 32 {
+                    self.receive(link)?;
+                    burst = 0;
+                }
             } else {
                 state.enqueue(release_at, payload);
             }

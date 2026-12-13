@@ -17,11 +17,12 @@
 //! verbatim. The harness never asserts a performance threshold: duration and
 //! counters are measurements.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use rtx_core::Timestamp;
 use rtx_quic::{ConnectionId, StreamError, StreamId};
+use rtx_testkit::alloc::{self, SceneTag};
 use rtx_webtransport::datagram;
 use rtx_webtransport::ids::SessionId;
 
@@ -268,7 +269,7 @@ pub fn find(id: &str) -> Option<Scenario> {
 pub fn latency_point(kind: Kind) -> &'static str {
     match kind {
         Kind::Rtt { .. } | Kind::Datagram { .. } | Kind::Batch { .. } => {
-            "client-observed DATAGRAM echo round trip / 2 (one-way estimate); echoes paired FIFO"
+            "client-observed DATAGRAM echo round trip / 2 (one-way estimate, paired by sequence number)"
         }
         Kind::Handshake { .. } => {
             "client-observed handshake duration (connect call to HandshakeComplete)"
@@ -287,56 +288,73 @@ pub fn latency_point(kind: Kind) -> &'static str {
 ///
 /// Returns a message when the scenario cannot run to completion.
 pub fn run(scenario: &Scenario, config: &RunConfig) -> Result<Measurement, String> {
-    let tag = rtx_testkit::alloc::scene(scenario.id);
-    rtx_testkit::alloc::reset(tag);
-    let wall_start = Instant::now();
-    let cpu_start = meta::cpu_time_micros(config.environment.clock_ticks_per_second);
-    let rss_start = meta::rss_peak_bytes();
-    let outcome = {
-        let _scope = rtx_testkit::alloc::enter(tag);
-        run_body(scenario, config)
-    };
-    let cpu_end = meta::cpu_time_micros(config.environment.clock_ticks_per_second);
-    let rss_end = meta::rss_peak_bytes();
-    let snapshot = rtx_testkit::alloc::snapshot(tag);
-
-    let mut measurement = outcome?;
-    measurement.wall_micros = meta::wall_micros(wall_start);
-    measurement.cpu_micros = cpu_end.unwrap_or(0).saturating_sub(cpu_start.unwrap_or(0));
-    measurement.rss_peak_bytes = rss_end.or(rss_start);
-    measurement.heap_peak_bytes = snapshot.peak_live_bytes;
-    measurement.alloc_count = snapshot.alloc_count;
-    measurement.free_count = snapshot.free_count;
-    measurement.allocated_bytes = snapshot.allocated_bytes;
-    measurement.notes.push(
-        "allocation counts cover the whole scenario, including harness bookkeeping".to_owned(),
-    );
-    Ok(measurement)
-}
-
-fn run_body(scenario: &Scenario, config: &RunConfig) -> Result<Measurement, String> {
+    let tag = alloc::scene(scenario.id);
+    let ticks = config.environment.clock_ticks_per_second;
     match scenario.kind {
         Kind::Rtt {
             rtt_millis,
             webtransport,
-        } => run_rtt(config, rtt_millis, webtransport),
+        } => measure(tag, ticks, || run_rtt(config, rtt_millis, webtransport)),
         Kind::Handshake {
             concurrency,
             loss_percent,
-        } => run_handshake(config, concurrency, loss_percent),
+        } => measure(tag, ticks, || {
+            run_handshake(config, concurrency, loss_percent)
+        }),
         Kind::Datagram {
             rtt_millis,
             loss_percent,
-        } => run_datagram(config, rtt_millis, loss_percent),
+        } => measure(tag, ticks, || {
+            run_datagram(config, rtt_millis, loss_percent)
+        }),
         Kind::Stream {
             direction,
             size_mebibytes,
             concurrency,
-        } => run_stream(config, direction, size_mebibytes, concurrency),
-        Kind::Idle { requested } => run_idle(config, requested),
-        Kind::Active => run_active(config),
-        Kind::Batch { batch } => run_batch(config, batch),
+        } => measure(tag, ticks, || {
+            run_stream(config, direction, size_mebibytes, concurrency)
+        }),
+        Kind::Idle { requested } => measure(tag, ticks, || run_idle(config, requested)),
+        Kind::Active => {
+            let ladder: &[u32] = if smoke(config) {
+                &[10, 20]
+            } else {
+                &[100, 500, 1000, 2500, 5000]
+            };
+            run_active(tag, ticks, ladder, |level| run_active_level(config, level))
+        }
+        Kind::Batch { batch } => measure(tag, ticks, || run_batch(config, batch)),
     }
+}
+
+/// Collect one set of counters over exactly one attempt.
+fn measure(
+    tag: SceneTag,
+    ticks: u64,
+    body: impl FnOnce() -> Result<Measurement, String>,
+) -> Result<Measurement, String> {
+    alloc::reset(tag);
+    let cpu_start = meta::cpu_time_micros(ticks);
+    let wall_start = Instant::now();
+    let mut measurement = {
+        let _scope = alloc::enter(tag);
+        body()
+    }?;
+    measurement.wall_micros = meta::wall_micros(wall_start);
+    let cpu_end = meta::cpu_time_micros(ticks);
+    let snapshot = alloc::snapshot(tag);
+    measurement.cpu_micros = cpu_end
+        .zip(cpu_start)
+        .map_or(0, |(end, start)| end.saturating_sub(start));
+    measurement.rss_peak_bytes = meta::rss_peak_bytes();
+    measurement.heap_peak_bytes = snapshot.peak_live_bytes;
+    measurement.alloc_count = snapshot.alloc_count;
+    measurement.free_count = snapshot.free_count;
+    measurement.allocated_bytes = snapshot.allocated_bytes;
+    measurement
+        .notes
+        .push("allocation counts include harness bookkeeping for this measurement".to_owned());
+    Ok(measurement)
 }
 
 fn smoke(config: &RunConfig) -> bool {
@@ -350,6 +368,7 @@ fn new_sim(config: &RunConfig, loss_percent: u8, rtt_micros: u64) -> Result<Sim,
         loss_percent,
         rtt_micros,
         config.seed,
+        net::ADVERTISED_MAX_DATAGRAM_FRAME_SIZE,
     )
 }
 
@@ -422,7 +441,7 @@ fn run_rtt(config: &RunConfig, rtt_millis: u64, webtransport: bool) -> Result<Me
     if webtransport && negotiated.is_none() {
         return Err("server did not advertise max_datagram_frame_size".to_owned());
     }
-    let payload = pattern(payload_len);
+    let mut payload = pattern(payload_len);
 
     let mut session = None;
     let mut wt_client = WtClient::default();
@@ -446,11 +465,9 @@ fn run_rtt(config: &RunConfig, rtt_millis: u64, webtransport: bool) -> Result<Me
         } else {
             Duration::from_millis(500)
         });
-    let pair_latency = true;
     let mut stats = EchoStats::default();
     let mut encoded = vec![0u8; max_len.max(payload_len + 8)];
     let mut receive = vec![0u8; max_len.max(payload_len + 8)];
-    let mut pending: VecDeque<Timestamp> = VecDeque::new();
     let start = Instant::now();
     let interval = 1_000_000 / u64::from(pps.max(1));
     let send_until = start + duration;
@@ -462,13 +479,12 @@ fn run_rtt(config: &RunConfig, rtt_millis: u64, webtransport: bool) -> Result<Me
                 &mut sim,
                 client,
                 session,
-                &payload,
+                &mut payload,
                 max_len,
                 &mut encoded,
                 &mut stats,
             )?;
             if accepted {
-                pending.push_back(sim.now());
                 next_send = Timestamp::from_micros(next_send.as_micros().saturating_add(interval));
             }
         }
@@ -490,14 +506,12 @@ fn run_rtt(config: &RunConfig, rtt_millis: u64, webtransport: bool) -> Result<Me
             max_len,
             payload_len,
             &mut receive,
-            &mut pending,
-            pair_latency,
             &mut stats,
         )?;
         sim.wait(Duration::from_micros(200))?;
     }
     let stop = Instant::now() + drain;
-    while Instant::now() < stop && !pending.is_empty() {
+    while Instant::now() < stop && stats.outstanding() > 0 {
         sim.tick()?;
         service_webtransport(
             &mut sim,
@@ -517,14 +531,12 @@ fn run_rtt(config: &RunConfig, rtt_millis: u64, webtransport: bool) -> Result<Me
             max_len,
             payload_len,
             &mut receive,
-            &mut pending,
-            pair_latency,
             &mut stats,
         )?;
         sim.wait(Duration::from_micros(200))?;
     }
 
-    let measurement = finish_echo(&sim, stats, pending.len() as u64, negotiated, payload_len);
+    let measurement = finish_echo(&sim, stats, negotiated, payload_len);
     Ok(measurement)
 }
 
@@ -551,7 +563,7 @@ fn run_datagram(
     // HTTP Datagram payload = quarter stream ID varint + WebTransport payload.
     // The quarter ID for the first client CONNECT stream fits one byte.
     let payload_len = max_len.saturating_sub(1).max(1);
-    let payload = pattern(payload_len);
+    let mut payload = pattern(payload_len);
 
     let mut wt_client = WtClient::default();
     let mut wt_server = WtServer::default();
@@ -566,11 +578,9 @@ fn run_datagram(
     )?;
     let session = wt_client.session();
 
-    let pair_latency = loss_percent == 0;
     let mut stats = EchoStats::default();
     let mut encoded = vec![0u8; max_len];
     let mut receive = vec![0u8; max_len];
-    let mut pending: VecDeque<Timestamp> = VecDeque::new();
     let start = Instant::now();
     let interval = 1_000_000 / u64::from(pps.max(1));
     let send_until = start + duration;
@@ -582,13 +592,12 @@ fn run_datagram(
                 &mut sim,
                 client,
                 session,
-                &payload,
+                &mut payload,
                 max_len,
                 &mut encoded,
                 &mut stats,
             )?;
             if accepted {
-                pending.push_back(sim.now());
                 next_send = Timestamp::from_micros(next_send.as_micros().saturating_add(interval));
             }
         }
@@ -607,8 +616,6 @@ fn run_datagram(
             max_len,
             payload_len,
             &mut receive,
-            &mut pending,
-            pair_latency,
             &mut stats,
         )?;
         sim.wait(Duration::from_micros(200))?;
@@ -620,7 +627,7 @@ fn run_datagram(
             Duration::from_millis(500)
         });
     let stop = Instant::now() + drain;
-    while Instant::now() < stop && !pending.is_empty() {
+    while Instant::now() < stop && stats.outstanding() > 0 {
         sim.tick()?;
         service_webtransport(
             &mut sim,
@@ -637,29 +644,15 @@ fn run_datagram(
             max_len,
             payload_len,
             &mut receive,
-            &mut pending,
-            pair_latency,
             &mut stats,
         )?;
         sim.wait(Duration::from_micros(200))?;
     }
 
-    let mut measurement = finish_echo(
-        &sim,
-        stats,
-        pending.len() as u64,
-        Some(negotiated),
-        payload_len,
-    );
+    let mut measurement = finish_echo(&sim, stats, Some(negotiated), payload_len);
     measurement.notes.push(format!(
         "payload {payload_len} B derived from the negotiated max_datagram_frame_size ({negotiated} B): minus {DATAGRAM_ENGINE_RESERVE} B engine accounting and the quarter-stream-ID varint"
     ));
-    if loss_percent > 0 {
-        measurement.notes.push(
-            "latency samples suppressed under induced loss: QUIC DATAGRAM echo pairing is FIFO and cannot attribute a round trip to a specific send"
-                .to_owned(),
-        );
-    }
     Ok(measurement)
 }
 
@@ -945,17 +938,24 @@ fn run_idle(config: &RunConfig, requested: u32) -> Result<Measurement, String> {
 }
 
 /// PS10: largest runnable active session count, tried over a ladder.
-fn run_active(config: &RunConfig) -> Result<Measurement, String> {
-    let ladder: &[u32] = if smoke(config) {
-        &[10, 20]
-    } else {
-        &[100, 500, 1000, 2500, 5000]
-    };
-    let mut best: Option<Measurement> = None;
+fn run_active(
+    tag: SceneTag,
+    ticks: u64,
+    ladder: &[u32],
+    mut run_level: impl FnMut(u32) -> Result<Measurement, String>,
+) -> Result<Measurement, String> {
+    let mut best = None;
     for &level in ladder {
-        match run_active_level(config, level) {
+        match measure(tag, ticks, || run_level(level)) {
             Ok(measurement) => best = Some(measurement),
-            Err(_) => break,
+            Err(error) => {
+                let reason = format!("active level {level} failed with {error}");
+                let Some(mut measurement) = best else {
+                    return Err(reason);
+                };
+                measurement.notes.push(reason);
+                return Ok(measurement);
+            }
         }
     }
     best.ok_or_else(|| "no active-session level ran".to_owned())
@@ -966,11 +966,20 @@ fn run_active_level(config: &RunConfig, level: u32) -> Result<Measurement, Strin
     let ids = sim.connect_many(level)?;
     sim.pump_until(handshake_cap(config), |sim| {
         sim.client_handshakes >= u64::from(level)
+    })
+    .map_err(|error| {
+        format!(
+            "{error} ({} of {level} handshakes completed)",
+            sim.client_handshakes
+        )
     })?;
     let payload = pattern(64);
+    let mut sent = 0u64;
     let mut echoes = 0u64;
     for id in &ids {
-        sim.try_send_datagram(*id, &payload)?;
+        if sim.try_send_datagram(*id, &payload)? {
+            sent += 1;
+        }
     }
     let mut buffer = vec![0u8; 128];
     let start = Instant::now();
@@ -988,18 +997,18 @@ fn run_active_level(config: &RunConfig, level: u32) -> Result<Measurement, Strin
                 }
             }
         }
-        if echoes >= u64::from(level) {
+        if echoes >= sent {
             break;
         }
         sim.wait(Duration::from_millis(1))?;
     }
-    if echoes < u64::from(level) / 2 {
+    if echoes < u64::from(level).div_ceil(2) {
         return Err(format!(
-            "active level {level} produced {echoes} echoes, below half the sessions"
+            "{echoes} echoes from {sent} accepted sends, below half the sessions"
         ));
     }
-    let mut measurement = Measurement {
-        packets_sent: u64::from(level),
+    Ok(Measurement {
+        packets_sent: sent,
         packets_received: echoes,
         payload_bytes: echoes.saturating_mul(64),
         wire_bytes_out: sim.wire_bytes_out,
@@ -1023,46 +1032,41 @@ fn run_active_level(config: &RunConfig, level: u32) -> Result<Measurement, Strin
         requested_sessions: Some(u64::from(level)),
         effective_sessions: Some(sim.client_handshakes),
         notes: vec![
-            "active throughput is one 64 B DATAGRAM per session; the ladder stops at the first level that cannot echo half its sessions"
-                .to_owned(),
+            "one 64 B DATAGRAM attempted per session, requiring echoes from at least half the sessions".to_owned(),
+            "time and allocations cover the selected level only. RSS is a process high-water mark".to_owned(),
         ],
-    };
-    if sim.client_handshakes < u64::from(level) {
-        measurement.notes.push(format!(
-            "{} of {level} handshakes completed",
-            sim.client_handshakes
-        ));
-    }
-    Ok(measurement)
+    })
 }
 
 /// PB1: datagram batching.
 fn run_batch(config: &RunConfig, batch: u32) -> Result<Measurement, String> {
     let total = if smoke(config) { 500_u64 } else { 10_000 };
     let payload_len = 1_000usize;
-    let payload = pattern(payload_len);
-    let mut sim = new_sim(config, 0, 0)?;
+    let mut payload = pattern(payload_len);
+    // quinn-proto also uses the advertised limit as the whole receive
+    // queue. Give every PB1 size the same room for several in-flight batches
+    // while keeping the negotiated payload scenarios on the 1100-byte limit.
+    const BATCH_RECEIVE_BUFFER: usize = 1024 * 1024;
+    let mut sim = Sim::new(
+        &config.certificate_der,
+        &config.private_key_der,
+        0,
+        0,
+        config.seed,
+        BATCH_RECEIVE_BUFFER,
+    )?;
     let (client, server) = connect_and_establish(&mut sim, config)?;
-    let pair_latency = true;
+    let negotiated = negotiated_datagram_size(&sim);
     let mut stats = EchoStats::default();
     let mut receive = vec![0u8; 2048];
-    let mut pending: VecDeque<Timestamp> = VecDeque::new();
     let start = Instant::now();
-    let mut sent = 0u64;
-    while sent < total {
+    while stats.packets_sent() < total {
         sim.tick()?;
         for _ in 0..batch {
-            if sent >= total {
+            if stats.packets_sent() >= total
+                || !send_one(&mut sim, client, None, &mut payload, 0, &mut [], &mut stats)?
+            {
                 break;
-            }
-            match sim.try_send_datagram(client, &payload) {
-                Ok(true) => {
-                    sent += 1;
-                    pending.push_back(sim.now());
-                    stats.packets_sent += 1;
-                }
-                Ok(false) => break,
-                Err(error) => return Err(error),
             }
         }
         sim.echo_server_datagrams(server)?;
@@ -1073,8 +1077,6 @@ fn run_batch(config: &RunConfig, batch: u32) -> Result<Measurement, String> {
             0,
             payload_len,
             &mut receive,
-            &mut pending,
-            pair_latency,
             &mut stats,
         )?;
         if start.elapsed() > Duration::from_secs(if smoke(config) { 5 } else { 120 }) {
@@ -1083,7 +1085,7 @@ fn run_batch(config: &RunConfig, batch: u32) -> Result<Measurement, String> {
         sim.wait(Duration::from_micros(200))?;
     }
     let drain = Instant::now() + Duration::from_millis(500);
-    while Instant::now() < drain && !pending.is_empty() {
+    while Instant::now() < drain && stats.outstanding() > 0 {
         sim.tick()?;
         sim.echo_server_datagrams(server)?;
         receive_echoes(
@@ -1093,15 +1095,13 @@ fn run_batch(config: &RunConfig, batch: u32) -> Result<Measurement, String> {
             0,
             payload_len,
             &mut receive,
-            &mut pending,
-            pair_latency,
             &mut stats,
         )?;
         sim.wait(Duration::from_micros(200))?;
     }
-    let mut measurement = finish_echo(&sim, stats, pending.len() as u64, None, payload_len);
+    let mut measurement = finish_echo(&sim, stats, negotiated, payload_len);
     measurement.notes.push(format!(
-        "batch={batch}: {batch} datagrams queued per pump round; rtx-quic has no batch syscall, so this is a harness-side grouping"
+        "up to {batch} datagrams per pump round, grouped by the harness with a {BATCH_RECEIVE_BUFFER} B receive queue per endpoint"
     ));
     Ok(measurement)
 }
@@ -1112,11 +1112,46 @@ const AUTHORITY: &str = "127.0.0.1:4433";
 /// Accumulates echo statistics across the send/receive loops.
 #[derive(Debug, Default)]
 struct EchoStats {
-    packets_sent: u64,
-    packets_received: u64,
-    payload_bytes: u64,
+    // Each finite run starts at sequence 0. An empty slot is an echo we
+    // already counted. Loss and reordering never shift another packet's time.
+    sent_at: Vec<Option<Timestamp>>,
     latency_micros: Vec<u64>,
     oversized: u64,
+}
+
+impl EchoStats {
+    fn packets_sent(&self) -> u64 {
+        self.sent_at.len() as u64
+    }
+
+    fn outstanding(&self) -> usize {
+        self.sent_at.len() - self.latency_micros.len()
+    }
+
+    fn stamp(&self, payload: &mut [u8]) -> Result<(), String> {
+        let prefix = payload
+            .first_chunk_mut::<8>()
+            .ok_or("echo payload too short for sequence")?;
+        *prefix = self.packets_sent().to_be_bytes();
+        Ok(())
+    }
+
+    fn record_echo(&mut self, payload: &[u8], now: Timestamp) -> Result<(), String> {
+        let prefix = payload
+            .first_chunk::<8>()
+            .ok_or("truncated echo sequence")?;
+        let sequence =
+            usize::try_from(u64::from_be_bytes(*prefix)).map_err(|_| "invalid echo sequence")?;
+        let slot = self
+            .sent_at
+            .get_mut(sequence)
+            .ok_or("unknown echo sequence")?;
+        if let Some(sent) = slot.take() {
+            let round_trip = now.as_micros().saturating_sub(sent.as_micros());
+            self.latency_micros.push(round_trip / 2);
+        }
+        Ok(())
+    }
 }
 
 fn service_webtransport(
@@ -1139,11 +1174,12 @@ fn send_one(
     sim: &mut Sim,
     connection: ConnectionId,
     session: Option<SessionId>,
-    payload: &[u8],
+    payload: &mut [u8],
     max_len: usize,
     encoded: &mut [u8],
     stats: &mut EchoStats,
 ) -> Result<bool, String> {
+    stats.stamp(payload)?;
     let bytes: &[u8] = match session {
         Some(session) => {
             let written = datagram::encode(session, payload, max_len, encoded)
@@ -1152,20 +1188,13 @@ fn send_one(
         }
         None => payload,
     };
-    match sim.try_send_datagram(connection, bytes) {
-        Ok(true) => {
-            stats.packets_sent = stats.packets_sent.saturating_add(1);
-            Ok(true)
-        }
-        Ok(false) => Ok(false),
-        Err(error) => Err(error),
+    let accepted = sim.try_send_datagram(connection, bytes)?;
+    if accepted {
+        stats.sent_at.push(Some(sim.now()));
     }
+    Ok(accepted)
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the echo loop needs the connection, session, buffers, timing queue and counters in one place"
-)]
 fn receive_echoes(
     sim: &mut Sim,
     connection: ConnectionId,
@@ -1173,34 +1202,25 @@ fn receive_echoes(
     max_len: usize,
     payload_len: usize,
     buffer: &mut [u8],
-    pending: &mut VecDeque<Timestamp>,
-    pair_latency: bool,
     stats: &mut EchoStats,
 ) -> Result<(), String> {
     loop {
         match sim.client.poll_datagram(connection, buffer) {
             Ok(Some(len)) => {
-                if let Some(session) = session {
+                let payload = if let Some(session) = session {
                     let (decoded, _) = datagram::decode(&buffer[..len], session, max_len)
                         .map_err(|error| format!("datagram decode: {error:?}"))?;
-                    if decoded.payload().len() != payload_len {
-                        return Err(format!(
-                            "echo payload is {} B, expected {payload_len} B",
-                            decoded.payload().len()
-                        ));
-                    }
+                    decoded.payload()
+                } else {
+                    &buffer[..len]
+                };
+                if payload.len() != payload_len {
+                    return Err(format!(
+                        "echo payload is {} B, expected {payload_len} B",
+                        payload.len()
+                    ));
                 }
-                if let Some(sent) = pending.pop_front()
-                    && pair_latency
-                {
-                    let now = sim.now();
-                    let round_trip = now.as_micros().saturating_sub(sent.as_micros());
-                    stats.latency_micros.push(round_trip / 2);
-                }
-                stats.packets_received = stats.packets_received.saturating_add(1);
-                stats.payload_bytes = stats
-                    .payload_bytes
-                    .saturating_add(u64::try_from(payload_len).unwrap_or(0));
+                stats.record_echo(payload, sim.now())?;
             }
             Ok(None) => return Ok(()),
             Err(rtx_quic::DatagramError::BufferTooSmall { datagram_len }) => {
@@ -1219,7 +1239,6 @@ fn receive_echoes(
 fn finish_echo(
     sim: &Sim,
     stats: EchoStats,
-    outstanding: u64,
     negotiated: Option<u64>,
     payload_len: usize,
 ) -> Measurement {
@@ -1230,15 +1249,11 @@ fn finish_echo(
             stats.oversized
         ));
     }
-    if outstanding > 0 {
-        notes.push(format!(
-            "{outstanding} datagrams were still outstanding at the end"
-        ));
-    }
+    let received = stats.latency_micros.len() as u64;
     Measurement {
-        packets_sent: stats.packets_sent,
-        packets_received: stats.packets_received,
-        payload_bytes: stats.payload_bytes,
+        packets_sent: stats.packets_sent(),
+        packets_received: received,
+        payload_bytes: received.saturating_mul(payload_len as u64),
         wire_bytes_out: sim.wire_bytes_out,
         wire_bytes_in: sim.wire_bytes_in,
         packets_dropped: sim.dropped(),
@@ -1268,4 +1283,75 @@ fn pattern(len: usize) -> Vec<u8> {
     (0..len)
         .map(|index| u8::try_from(index % PATTERN_PERIOD).unwrap_or(0))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_ladder_measures_the_last_success_in_isolation() {
+        let tag = alloc::scene("test-active-ladder");
+        let selected = run_active(tag, 100, &[10, 20, 30, 40], |level| {
+            let size = if level == 20 { 4096 } else { 65536 };
+            std::hint::black_box(vec![0u8; size]);
+            if level == 30 {
+                return Err("timeout".to_owned());
+            }
+            Ok(Measurement {
+                connections: u64::from(level),
+                packets_sent: u64::from(level),
+                ..Measurement::default()
+            })
+        })
+        .unwrap();
+        assert_eq!(selected.connections, 20);
+        assert_eq!(selected.packets_sent, 20);
+        assert_eq!(selected.allocated_bytes, 4096);
+        assert_eq!(selected.heap_peak_bytes, 4096);
+        assert!(
+            selected
+                .notes
+                .iter()
+                .any(|n| n.contains("30") && n.contains("timeout"))
+        );
+    }
+
+    #[test]
+    fn active_ladder_reports_first_level_failure() {
+        let tag = alloc::scene("test-active-failure");
+        let error =
+            run_active(tag, 100, &[10, 20], |_| Err("no handshakes".to_owned())).unwrap_err();
+        assert!(error.contains("10") && error.contains("no handshakes"));
+    }
+
+    #[test]
+    fn missing_reordered_and_duplicate_echoes_do_not_shift_latency() {
+        let mut stats = EchoStats::default();
+        let mut payloads = [[0xaa; 64]; 3];
+        for (payload, micros) in payloads.iter_mut().zip([10, 20, 30]) {
+            stats.stamp(payload).unwrap();
+            assert_eq!(&payload[8..], &[0xaa; 56]);
+            stats.sent_at.push(Some(Timestamp::from_micros(micros)));
+        }
+        // Sequence 0 is missing. The next two come back in reverse order.
+        for (index, now) in [(2, 40), (2, 50), (1, 60)] {
+            stats
+                .record_echo(&payloads[index], Timestamp::from_micros(now))
+                .unwrap();
+        }
+        assert_eq!(stats.latency_micros, [5, 20]);
+        assert_eq!(stats.outstanding(), 1);
+    }
+
+    #[test]
+    fn invalid_echo_sequences_do_not_consume_timestamps() {
+        let mut stats = EchoStats::default();
+        let now = Timestamp::from_micros(10);
+        assert!(stats.stamp(&mut [0; 7]).is_err());
+        stats.sent_at.push(Some(now));
+        assert!(stats.record_echo(&[0; 7], now).is_err());
+        assert!(stats.record_echo(&1_u64.to_be_bytes(), now).is_err());
+        assert_eq!(stats.outstanding(), 1);
+    }
 }
