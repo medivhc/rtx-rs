@@ -39,7 +39,7 @@ benchmarks/m3/
 | `M3-PS8` | `ps8-datagram-rtt{10,50,200}-loss{0,1,5,10}` | negotiated `max_datagram_frame_size`, 1000 pps, 60 s, loss × RTT |
 | `M3-PS9` | `ps9-stream-{uni,bi}-{1,16}mib-c{1,10,100}` | uni/bi, 1 MiB/16 MiB, concurrency 1/10/100 |
 | `M3-PS10` | `ps10-idle-{1,100,1000,10000}`, `ps10-active-max` | idle tiers and the largest runnable active count |
-| `M3-PB1` | `pb1-batch-{1,8,32,64}` | 8 datagrams per pump round, 1000-byte payloads |
+| `M3-PB1` | `pb1-batch-{1,8,32,64}` | 1, 8, 32 or 64 datagrams per pump round, 1000-byte payloads |
 
 `--smoke` reduces durations, packet counts and concurrency (each result carries
 `smoke: true` and the effective cap in `notes`). The formal mode uses the gate
@@ -109,9 +109,19 @@ A dimension the run cannot measure is `null` with a `reason`; nothing is filled
 with `0` or an estimate. One exception: `alloc_per.packet` is `null` in
 scenarios that send no DATAGRAMs and carries no `packet_reason` field; the
 absence of packets is visible in `counters.packets_sent` /
-`counters.packets_received`. Latency is only sampled when the netem loss is 0,
-because FIFO echo pairing cannot attribute a round trip to a specific send
-when datagrams are lost; the result notes say so.
+`counters.packets_received`.
+
+PS6, PS8 and PB1 put a big-endian sequence number in the first eight bytes
+of each fixed-length DATAGRAM payload. A successful send stores its timestamp
+at that index. Each unique echo contributes one RTT/2 sample, including under
+injected loss. `datagrams_unanswered` counts accepted sends with no matching
+echo after the drain. `dropped_by_netem` counts simulated UDP drops in either
+direction, including handshake and control traffic.
+
+PB1 uses a 1 MiB QUIC receive queue on each endpoint for all batch sizes.
+The pump drains the receiving socket every 32 immediate UDP sends within a
+transmit round. PS6 and PS8 keep the 1100-byte advertised DATAGRAM limit
+used to derive their payload sizes.
 
 CPU time comes from `getrusage`-equivalent `/proc/self/stat` ticks
 (`getconf CLK_TCK`, fallback 100 with `clock_ticks_source: fallback`). `perf
